@@ -2,6 +2,8 @@ package udpnat
 
 import (
 	"context"
+	"errors"
+	"io"
 	"testing"
 	"time"
 
@@ -68,6 +70,115 @@ func TestNatConnPacketBatchWriterCreator(t *testing.T) {
 	if writer.count != 2 {
 		t.Fatalf("unexpected write count: %d", writer.count)
 	}
+}
+
+func TestNatConnReadPacketEmptyDatagrams(t *testing.T) {
+	t.Parallel()
+
+	handler := make(testConnectionHandler, 1)
+	service := New(handler, testPrepare(testPacketWriter{}), time.Minute, false)
+	source := M.ParseSocksaddr("10.0.0.1:1000")
+	destinations := []M.Socksaddr{
+		M.ParseSocksaddr("1.1.1.1:53"),
+		M.ParseSocksaddr("2.2.2.2:53"),
+		M.ParseSocksaddr("3.3.3.3:53"),
+		M.ParseSocksaddr("4.4.4.4:53"),
+		M.ParseSocksaddr("5.5.5.5:53"),
+	}
+	payloads := [][]byte{
+		nil,
+		[]byte("A"),
+		nil,
+		nil,
+		[]byte("B"),
+	}
+
+	for i := range payloads {
+		service.NewPacket([][]byte{payloads[i]}, source, destinations[i], nil)
+	}
+
+	conn := <-handler
+	defer conn.Close()
+
+	for i := range payloads {
+		buffer := buf.NewSize(64)
+		buffer.Resize(8, 0)
+		dest, err := conn.ReadPacket(buffer)
+		if err != nil {
+			buffer.Release()
+			t.Fatalf("packet %d: unexpected ReadPacket error: %v", i, err)
+		}
+		if dest != destinations[i] {
+			buffer.Release()
+			t.Fatalf("packet %d: destination = %v, want %v", i, dest, destinations[i])
+		}
+		if start := buffer.Start(); start != 8 {
+			buffer.Release()
+			t.Fatalf("packet %d: start = %d, want 8", i, start)
+		}
+		if got := string(buffer.Bytes()); got != string(payloads[i]) {
+			buffer.Release()
+			t.Fatalf("packet %d: payload = %q, want %q", i, got, payloads[i])
+		}
+		buffer.Release()
+	}
+
+	// Verify full buffer still returns io.ErrShortBuffer for non-empty packets.
+	service.NewPacket([][]byte{[]byte("C")}, source, destinations[0], nil)
+	fullBuf := buf.NewSize(4)
+	_, _ = fullBuf.Write([]byte("1234"))
+	_, err := conn.ReadPacket(fullBuf)
+	if !errors.Is(err, io.ErrShortBuffer) {
+		fullBuf.Release()
+		t.Fatalf("full buffer ReadPacket error = %v, want io.ErrShortBuffer", err)
+	}
+	if got := string(fullBuf.Bytes()); got != "1234" {
+		fullBuf.Release()
+		t.Fatalf("full buffer mutated: got %q, want %q", got, "1234")
+	}
+
+	// Empty datagram into a full buffer succeeds without mutating existing data.
+	service.NewPacket([][]byte{nil}, source, destinations[1], nil)
+	dest, err := conn.ReadPacket(fullBuf)
+	if err != nil {
+		fullBuf.Release()
+		t.Fatalf("empty datagram into full buffer error = %v, want nil", err)
+	}
+	if dest != destinations[1] || string(fullBuf.Bytes()) != "1234" {
+		fullBuf.Release()
+		t.Fatalf("empty datagram into full buffer got (%v, %q), want (%v, %q)", dest, fullBuf.Bytes(), destinations[1], "1234")
+	}
+	fullBuf.Release()
+
+	// Partial free space shorter than payload returns io.ErrShortBuffer without truncation,
+	// and subsequent packets remain readable.
+	service.NewPacket([][]byte{[]byte("ABCDEF")}, source, destinations[2], nil)
+	service.NewPacket([][]byte{[]byte("OK")}, source, destinations[3], nil)
+
+	shortBuf := buf.NewSize(6)
+	_, _ = shortBuf.Write([]byte("XY"))
+	_, err = conn.ReadPacket(shortBuf)
+	if !errors.Is(err, io.ErrShortBuffer) {
+		shortBuf.Release()
+		t.Fatalf("partial short buffer ReadPacket error = %v, want io.ErrShortBuffer", err)
+	}
+	if got := string(shortBuf.Bytes()); got != "XY" {
+		shortBuf.Release()
+		t.Fatalf("partial short buffer truncated/mutated: got %q, want %q", got, "XY")
+	}
+	shortBuf.Release()
+
+	nextBuf := buf.NewSize(16)
+	dest, err = conn.ReadPacket(nextBuf)
+	if err != nil {
+		nextBuf.Release()
+		t.Fatalf("subsequent ReadPacket after ErrShortBuffer error = %v", err)
+	}
+	if dest != destinations[3] || string(nextBuf.Bytes()) != "OK" {
+		nextBuf.Release()
+		t.Fatalf("subsequent packet got (%v, %q), want (%v, %q)", dest, nextBuf.Bytes(), destinations[3], "OK")
+	}
+	nextBuf.Release()
 }
 
 type testConnectionHandler chan N.PacketConn
