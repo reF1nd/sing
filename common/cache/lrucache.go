@@ -68,13 +68,14 @@ func New[K comparable, V any](options ...Option[K, V]) *LruCache[K, V] {
 }
 
 func (c *LruCache[K, V]) Load(key K) (V, bool) {
-	entry := c.get(key)
-	if entry == nil {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	le := c.loadLocked(key)
+	if le == nil {
 		return common.DefaultValue[V](), false
 	}
-	value := entry.value
-
-	return value, true
+	return le.Value.value, true
 }
 
 func (c *LruCache[K, V]) LoadOrStore(key K, constructor func() V) (V, bool) {
@@ -152,12 +153,14 @@ create:
 }
 
 func (c *LruCache[K, V]) LoadWithExpire(key K) (V, time.Time, bool) {
-	entry := c.get(key)
-	if entry == nil {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	le := c.loadLocked(key)
+	if le == nil {
 		return common.DefaultValue[V](), time.Time{}, false
 	}
-
-	return entry.value, time.Unix(entry.expires, 0), true
+	return le.Value.value, time.Unix(le.Value.expires, 0), true
 }
 
 func (c *LruCache[K, V]) Exist(key K) bool {
@@ -217,10 +220,7 @@ func (c *LruCache[K, V]) Range(block func(key K, value V)) {
 	}
 }
 
-func (c *LruCache[K, V]) get(key K) *entry[K, V] {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
+func (c *LruCache[K, V]) loadLocked(key K) *list.Element[*entry[K, V]] {
 	le, ok := c.cache[key]
 	if !ok {
 		return nil
@@ -234,11 +234,10 @@ func (c *LruCache[K, V]) get(key K) *entry[K, V] {
 	}
 
 	c.lru.MoveToBack(le)
-	entry := le.Value
 	if c.maxAge > 0 && c.updateAgeOnGet {
-		entry.expires = time.Now().Unix() + c.maxAge
+		le.Value.expires = time.Now().Unix() + c.maxAge
 	}
-	return entry
+	return le
 }
 
 // Delete removes the value associated with a key.
@@ -255,8 +254,8 @@ func (c *LruCache[K, V]) Delete(key K) {
 func (c *LruCache[K, V]) Clear() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for element := c.lru.Front(); element != nil; element = element.Next() {
-		c.deleteElement(element)
+	for le := c.lru.Front(); le != nil; le = c.lru.Front() {
+		c.deleteElement(le)
 	}
 }
 
