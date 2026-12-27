@@ -2,6 +2,7 @@ package socks
 
 import (
 	"net"
+	"sync"
 
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/buf"
@@ -24,14 +25,26 @@ type AssociatePacketConn struct {
 	conn       N.ExtendedConn
 	remoteAddr M.Socksaddr
 	underlying net.Conn
+	closeFn    func() error
 }
 
 func NewAssociatePacketConn(conn net.Conn, remoteAddr M.Socksaddr, underlying net.Conn) *AssociatePacketConn {
+	extendedConn := bufio.NewExtendedConn(conn)
+	return newAssociatePacketConn(extendedConn, remoteAddr, underlying, sync.OnceValue(func() error {
+		return common.Close(
+			extendedConn,
+			underlying,
+		)
+	}))
+}
+
+func newAssociatePacketConn(conn N.ExtendedConn, remoteAddr M.Socksaddr, underlying net.Conn, closeFn func() error) *AssociatePacketConn {
 	return &AssociatePacketConn{
 		AbstractConn: conn,
-		conn:         bufio.NewExtendedConn(conn),
+		conn:         conn,
 		remoteAddr:   remoteAddr,
 		underlying:   underlying,
+		closeFn:      closeFn,
 	}
 }
 
@@ -101,6 +114,9 @@ func (c *AssociatePacketConn) ReaderOverhead() int {
 }
 
 func (c *AssociatePacketConn) Close() error {
+	if c.closeFn != nil {
+		return c.closeFn()
+	}
 	return common.Close(
 		c.conn,
 		c.underlying,
