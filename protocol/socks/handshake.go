@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/sagernet/sing/common"
@@ -133,16 +134,73 @@ func HandleConnectionEx(
 	source M.Socksaddr,
 	onClose N.CloseHandlerFunc,
 ) error {
+	return handleConnectionEx(ctx, nil, conn, reader, authenticator, handler, packetListener, udpTimeout, source, onClose, false)
+}
+
+func ServeConnectionEx(
+	ctx context.Context, shutdownCtx context.Context, conn net.Conn, reader *std_bufio.Reader,
+	authenticator *auth.Authenticator,
+	handler HandlerEx,
+	packetListener PacketListener,
+	udpTimeout time.Duration,
+	// resolver TorResolver,
+	source M.Socksaddr,
+	onClose N.CloseHandlerFunc,
+) error {
+	return handleConnectionEx(ctx, shutdownCtx, conn, reader, authenticator, handler, packetListener, udpTimeout, source, onClose, true)
+}
+
+func handleConnectionEx(
+	ctx context.Context, shutdownCtx context.Context, conn net.Conn, reader *std_bufio.Reader,
+	authenticator *auth.Authenticator,
+	handler HandlerEx,
+	packetListener PacketListener,
+	udpTimeout time.Duration,
+	// resolver TorResolver,
+	source M.Socksaddr,
+	onClose N.CloseHandlerFunc,
+	ownLifecycle bool,
+) error {
+	guard := newConnGuard(ctx, shutdownCtx, sync.OnceValue(conn.Close))
+	finish := func(err error) error {
+		if !ownLifecycle {
+			guard.release()
+			return err
+		}
+		alreadyClosed, canceled := guard.claimClose()
+		if canceled {
+			err = guard.cancelErr()
+		}
+		if alreadyClosed {
+			if onClose != nil {
+				onClose(err)
+			}
+			return err
+		}
+		return N.CloseOnHandshakeFailure(&onceCloseReporter{
+			conn:      conn,
+			closeOnce: guard.closeTCP,
+		}, onClose, err)
+	}
+	if err := guard.checkCanceled(); err != nil {
+		return finish(err)
+	}
 	version, err := reader.ReadByte()
 	if err != nil {
-		return err
+		if guard.wasCanceled() {
+			return finish(guard.cancelErr())
+		}
+		return finish(err)
 	}
 	switch version {
 	case socks4.Version:
 		var request socks4.Request
 		request, err = socks4.ReadRequest0(reader)
 		if err != nil {
-			return err
+			if guard.wasCanceled() {
+				return finish(guard.cancelErr())
+			}
+			return finish(err)
 		}
 		switch request.Command {
 		case socks4.CommandConnect:
@@ -152,11 +210,17 @@ func HandleConnectionEx(
 						ReplyCode: socks4.ReplyCodeRejectedOrFailed,
 					})
 					if err != nil {
-						return err
+						if guard.wasCanceled() {
+							return finish(guard.cancelErr())
+						}
+						return finish(err)
 					}
-					return E.New("socks4: authentication failed, username=", request.Username)
+					return finish(E.New("socks4: authentication failed, username=", request.Username))
 				}
 				ctx = auth.ContextWithUser(ctx, request.Username)
+			}
+			if err = guard.handoff(); err != nil {
+				return finish(err)
 			}
 			handler.NewConnectionEx(ctx, cachedConn(NewLazyConn(conn, version), reader), source, request.Destination, onClose)
 			return nil
@@ -170,15 +234,21 @@ func HandleConnectionEx(
 				ReplyCode: socks4.ReplyCodeRejectedOrFailed,
 			})
 			if err != nil {
-				return err
+				if guard.wasCanceled() {
+					return finish(guard.cancelErr())
+				}
+				return finish(err)
 			}
-			return E.New("socks4: unsupported command ", request.Command)
+			return finish(E.New("socks4: unsupported command ", request.Command))
 		}
 	case socks5.Version:
 		var authRequest socks5.AuthRequest
 		authRequest, err = socks5.ReadAuthRequest0(reader)
 		if err != nil {
-			return err
+			if guard.wasCanceled() {
+				return finish(guard.cancelErr())
+			}
+			return finish(err)
 		}
 		var authMethod byte
 		if authenticator != nil && !common.Contains(authRequest.Methods, socks5.AuthTypeUsernamePassword) {
@@ -186,9 +256,12 @@ func HandleConnectionEx(
 				Method: socks5.AuthTypeNoAcceptedMethods,
 			})
 			if err != nil {
-				return err
+				if guard.wasCanceled() {
+					return finish(guard.cancelErr())
+				}
+				return finish(err)
 			}
-			return E.New("socks5: no acceptable auth methods")
+			return finish(E.New("socks5: no acceptable auth methods"))
 		}
 		if authenticator != nil {
 			authMethod = socks5.AuthTypeUsernamePassword
@@ -199,13 +272,19 @@ func HandleConnectionEx(
 			Method: authMethod,
 		})
 		if err != nil {
-			return err
+			if guard.wasCanceled() {
+				return finish(guard.cancelErr())
+			}
+			return finish(err)
 		}
 		if authMethod == socks5.AuthTypeUsernamePassword {
 			var usernamePasswordAuthRequest socks5.UsernamePasswordAuthRequest
 			usernamePasswordAuthRequest, err = socks5.ReadUsernamePasswordAuthRequest(reader)
 			if err != nil {
-				return err
+				if guard.wasCanceled() {
+					return finish(guard.cancelErr())
+				}
+				return finish(err)
 			}
 			ctx = auth.ContextWithUser(ctx, usernamePasswordAuthRequest.Username)
 			response := socks5.UsernamePasswordAuthResponse{}
@@ -216,22 +295,34 @@ func HandleConnectionEx(
 			}
 			err = socks5.WriteUsernamePasswordAuthResponse(conn, response)
 			if err != nil {
-				return err
+				if guard.wasCanceled() {
+					return finish(guard.cancelErr())
+				}
+				return finish(err)
 			}
 			if response.Status != socks5.UsernamePasswordStatusSuccess {
-				return E.New("socks5: authentication failed, username=", usernamePasswordAuthRequest.Username, ", password=", usernamePasswordAuthRequest.Password)
+				return finish(E.New("socks5: authentication failed, username=", usernamePasswordAuthRequest.Username, ", password=", usernamePasswordAuthRequest.Password))
 			}
 		}
 		var request socks5.Request
 		request, err = socks5.ReadRequest(reader)
 		if err != nil {
-			return err
+			if guard.wasCanceled() {
+				return finish(guard.cancelErr())
+			}
+			return finish(err)
 		}
 		switch request.Command {
 		case socks5.CommandConnect:
+			if err = guard.handoff(); err != nil {
+				return finish(err)
+			}
 			handler.NewConnectionEx(ctx, cachedConn(NewLazyConn(conn, version), reader), source, request.Destination, onClose)
 			return nil
 		case socks5.CommandUDPAssociate:
+			if err = guard.checkCanceled(); err != nil {
+				return finish(err)
+			}
 			var (
 				listenConfig net.ListenConfig
 				udpConn      net.PacketConn
@@ -242,19 +333,31 @@ func HandleConnectionEx(
 				udpConn, err = listenConfig.ListenPacket(ctx, M.NetworkFromNetAddr("udp", M.AddrFromNet(conn.LocalAddr())), M.SocksaddrFrom(M.AddrFromNet(conn.LocalAddr()), 0).String())
 			}
 			if err != nil {
-				return E.Cause(err, "socks5: listen udp")
+				return finish(E.Cause(err, "socks5: listen udp"))
+			}
+			closeUDP := sync.OnceValue(udpConn.Close)
+			if !guard.addCloseFn(closeUDP) {
+				return finish(guard.cancelErr())
 			}
 			err = socks5.WriteResponse(conn, socks5.Response{
 				ReplyCode: socks5.ReplyCodeSuccess,
 				Bind:      M.SocksaddrFromNet(udpConn.LocalAddr()).Unwrap(),
 			})
 			if err != nil {
-				_ = udpConn.Close()
-				return E.Cause(err, "socks5: write response")
+				_ = closeUDP()
+				if guard.wasCanceled() {
+					return finish(guard.cancelErr())
+				}
+				return finish(E.Cause(err, "socks5: write response"))
 			}
 			serverConn := bufio.NewServerPacketConn(udpConn)
-			associateConn := NewAssociatePacketConn(serverConn, M.Socksaddr{}, conn)
+			closePair := sync.OnceValue(func() error {
+				return E.Errors(closeUDP(), guard.closeTCP())
+			})
+			associateConn := newAssociatePacketConn(serverConn, M.Socksaddr{}, conn, closePair)
+			tcpMonitorDone := make(chan struct{})
 			go func() {
+				defer close(tcpMonitorDone)
 				var buffer [1]byte
 				_, _ = conn.Read(buffer[:])
 				_ = associateConn.Close()
@@ -275,11 +378,21 @@ func HandleConnectionEx(
 			}
 			if err != nil {
 				firstPacket.Release()
-				_ = socksPacketConn.Close()
-				return E.Cause(err, "socks5: read first packet")
+				guard.closeAll()
+				<-tcpMonitorDone
+				if guard.wasCanceled() {
+					return finish(guard.cancelErr())
+				}
+				return finish(E.Cause(err, "socks5: read first packet"))
 			}
 			if udpTimeout > 0 {
 				udpConn.SetReadDeadline(time.Time{})
+			}
+			if err = guard.handoff(); err != nil {
+				firstPacket.Release()
+				guard.closeAll()
+				<-tcpMonitorDone
+				return finish(err)
 			}
 			if udpTimeout > 0 {
 				ctx, socksPacketConn = canceler.NewPacketConn(ctx, socksPacketConn, udpTimeout)
@@ -297,12 +410,15 @@ func HandleConnectionEx(
 				ReplyCode: socks5.ReplyCodeUnsupported,
 			})
 			if err != nil {
-				return err
+				if guard.wasCanceled() {
+					return finish(guard.cancelErr())
+				}
+				return finish(err)
 			}
-			return E.New("socks5: unsupported command ", request.Command)
+			return finish(E.New("socks5: unsupported command ", request.Command))
 		}
 	}
-	return os.ErrInvalid
+	return finish(os.ErrInvalid)
 }
 
 func cachedConn(conn net.Conn, reader *std_bufio.Reader) net.Conn {
