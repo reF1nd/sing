@@ -26,6 +26,7 @@ type PacketReader interface {
 
 type packetReader struct {
 	TimeoutPacketReader
+	disableDirectRead bool
 	access            sync.Mutex
 	deadlineAccess    sync.Mutex
 	deadline          time.Time
@@ -48,6 +49,7 @@ type packetReadResult struct {
 func NewPacketReader(timeoutReader TimeoutPacketReader) PacketReader {
 	return &packetReader{
 		TimeoutPacketReader: timeoutReader,
+		disableDirectRead:   NeedAdditionalReadDeadline(timeoutReader),
 		ready:               make(chan struct{}, 1),
 		closeChan:           make(chan struct{}),
 		pipeDeadline:        makePipeDeadline(),
@@ -95,7 +97,7 @@ func (r *packetReader) ReadPacket(buffer *buf.Buffer) (destination M.Socksaddr, 
 		r.access.Unlock()
 		return copyPacketResult(result, buffer)
 	}
-	if !r.reading && r.deadline.IsZero() {
+	if !r.disableDirectRead && !r.reading && r.deadline.IsZero() {
 		r.inDirectRead = true
 		r.access.Unlock()
 		destination, err = r.TimeoutPacketReader.ReadPacket(buffer)
@@ -183,8 +185,14 @@ func (r *packetReader) pipeReadPacket(bufferSize int) {
 
 func copyPacketResult(result *packetReadResult, buffer *buf.Buffer) (M.Socksaddr, error) {
 	if result.buffer != nil {
-		_, _ = buffer.Write(result.buffer.Bytes())
-		result.buffer.Release()
+		defer result.buffer.Release()
+		if result.buffer.Len() > buffer.FreeLen() {
+			return result.destination, io.ErrShortBuffer
+		}
+		_, err := buffer.Write(result.buffer.Bytes())
+		if err != nil {
+			return result.destination, err
+		}
 	}
 	return result.destination, result.err
 }
